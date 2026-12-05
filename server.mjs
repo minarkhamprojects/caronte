@@ -93,6 +93,7 @@ const oauth = oauthEnabled
   ? createOAuth({
       publicUrl: PUBLIC_URL,
       allowedEmail: OAUTH_EMAIL,
+      loginSecret: TOKEN,
       jwtSecret: JWT_SECRET,
       tokenTtlSec: parseInt(process.env.CARONTE_OAUTH_TOKEN_TTL_SEC || "2592000", 10),
     })

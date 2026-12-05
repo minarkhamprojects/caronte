@@ -1,9 +1,11 @@
 // oauth.mjs — OAuth 2.1 (PKCE S256, DCR, audiencia RFC 8707) para Caronte.
 //
 // Caronte es su PROPIO Authorization Server e IdP. Emite su propio JWT (HS256).
-// Login = allowlist de UN email (uso personal), sin Google/GitHub.
+// Login = UN email permitido + el token del servidor (CARONTE_TOKEN), sin
+// Google/GitHub. El correo solo no basta: cualquiera que lo sepa podría
+// autorizarse si la URL es pública.
 //
-// Es una SEGUNDA vía de auth: el token fijo por header/?key= sigue funcionando
+// Es una SEGUNDA vía de auth: el token fijo por cabecera sigue funcionando
 // aparte (lo maneja server.mjs). Aquí solo va lo de OAuth.
 //
 // Sin dependencias nuevas: JWT/PKCE con node:crypto.
@@ -43,12 +45,15 @@ function verifyPkce(verifier, challenge) {
   return a.length === e.length && timingSafeEqual(a, e);
 }
 
-// config: { publicUrl, allowedEmail, jwtSecret, tokenTtlSec }
+// config: { publicUrl, allowedEmail, loginSecret, jwtSecret, tokenTtlSec }
 export function createOAuth(config) {
   const publicUrl = config.publicUrl.replace(/\/+$/, "");
   const RESOURCE = `${publicUrl}/mcp`;
   const allowedEmail = (config.allowedEmail || "").trim().toLowerCase();
   const jwtSecret = config.jwtSecret;
+  if (!config.loginSecret) throw new Error("oauth: falta loginSecret (CARONTE_TOKEN)");
+  const loginHash = createHash("sha256").update(String(config.loginSecret)).digest();
+  const loginOk = (t) => timingSafeEqual(createHash("sha256").update(String(t || "")).digest(), loginHash);
   const tokenTtlSec = config.tokenTtlSec || 2592000; // 30 días por defecto (uso personal)
 
   const PRM_URL = `${publicUrl}/.well-known/oauth-protected-resource`;
@@ -72,20 +77,22 @@ export function createOAuth(config) {
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Autorizar Caronte</title>
 <style>body{font-family:-apple-system,system-ui,sans-serif;max-width:420px;margin:12vh auto;padding:0 20px;color:#111}
-h1{font-size:20px}.muted{color:#666;font-size:14px}input[type=email]{width:100%;padding:10px;font-size:16px;margin:12px 0;box-sizing:border-box}
+h1{font-size:20px}.muted{color:#666;font-size:14px}input[type=email],input[type=password]{width:100%;padding:10px;font-size:16px;margin:12px 0;box-sizing:border-box}
 button{font-size:16px;padding:10px 18px;border:0;border-radius:8px;cursor:pointer}.ok{background:#111;color:#fff}.no{background:#eee;color:#111;margin-left:8px}</style>
 </head><body>
 <h1>🟠 Autorizar acceso a Caronte</h1>
 <p class="muted">Una app de Claude está pidiendo conectar a tu servidor Caronte
-(<code>${htmlEscape(RESOURCE)}</code>). Confirma tu email para autorizar.</p>
+(<code>${htmlEscape(RESOURCE)}</code>). Escribe tu email y el token del servidor
+(<code>CARONTE_TOKEN</code> del archivo .env) para autorizar.</p>
 <form method="post" action="${htmlEscape(publicUrl)}/callback">
 ${hidden}
 <input type="email" name="email" placeholder="tu-email@ejemplo.com" required autofocus>
+<input type="password" name="token" placeholder="CARONTE_TOKEN" required autocomplete="off">
 <div><button class="ok" type="submit">Autorizar</button>
 <button class="no" type="submit" name="deny" value="1" formnovalidate>Cancelar</button></div>
 </form>
-<p class="muted" style="margin-top:24px">Después de autorizar, todo comando peligroso
-sigue pidiendo tu aprobación por Telegram.</p>
+<p class="muted" style="margin-top:24px">Después de autorizar, las acciones en rojo
+(secretos, config de IA, persistencia, comandos destructivos) siguen bloqueadas.</p>
 </body></html>`;
   }
 
@@ -154,8 +161,9 @@ sigue pidiendo tu aprobación por Telegram.</p>
         if (b.state) u.searchParams.set("state", b.state);
         return res.redirect(302, u.toString());
       }
-      if ((b.email || "").trim().toLowerCase() !== allowedEmail) {
-        return res.status(403).type("html").send("<p>Email no autorizado.</p>");
+      const emailOk = (b.email || "").trim().toLowerCase() === allowedEmail;
+      if (!loginOk(b.token) || !emailOk) {
+        return res.status(403).type("html").send("<p>Email o token incorrecto.</p>");
       }
       const code = randomBytes(32).toString("base64url");
       codes.set(code, {

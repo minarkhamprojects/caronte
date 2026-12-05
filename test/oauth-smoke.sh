@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 # oauth-smoke.sh — flujo OAuth 2.1 completo contra un Caronte efímero, con curl.
 # Simula lo que hará claude.ai: 401 → metadata → DCR → authorize → callback →
-# token → initialize → tools/list. Más retrocompat del token fijo y bordes.
+# token → initialize → tools/list. Más token fijo por cabecera y bordes.
 #
 #   bash test/oauth-smoke.sh
 #
-# Arranca el server en :8799 (OAuth on, READ-ONLY, sin tocar la instancia viva),
+# Arranca el server en :8799 (OAuth on, bitácora temporal, sin tocar la instancia viva),
 # corre todo, y lo apaga al salir.
 
 set -uo pipefail
 cd "$(dirname "$0")/.."
-NODE=/opt/homebrew/bin/node
+NODE="$(command -v node)"
 BASE="http://localhost:8799"
 T="testtoken"
 AUD="/tmp/oauth_smoke_audit.jsonl"
@@ -72,7 +72,7 @@ chk "authorize → 200 (form)" "$AC" "200"
 
 echo "── 7. /callback: consentimiento → emite código (302) ──"
 LOC=$(curl -s -D - -o /dev/null "$BASE/callback" -X POST \
-  --data-urlencode "email=test@example.com" --data-urlencode "client_id=$CID" \
+  --data-urlencode "email=test@example.com" --data-urlencode "token=$T" --data-urlencode "client_id=$CID" \
   --data-urlencode "redirect_uri=http://localhost/cb" \
   --data-urlencode "code_challenge=$CHALLENGE" --data-urlencode "code_challenge_method=S256" \
   --data-urlencode "state=xyz" --data-urlencode "resource=$BASE/mcp" | grep -i '^location:')
@@ -80,10 +80,15 @@ chkc "callback preserva state" "$LOC" 'state=xyz'
 CODE=$(printf '%s' "$LOC" | grep -o 'code=[^&[:space:]]*' | head -1 | cut -d= -f2)
 chkc "callback emitió code" "$CODE" '.'
 BAD=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/callback" -X POST \
-  --data-urlencode "email=intruso@x.com" --data-urlencode "client_id=$CID" \
+  --data-urlencode "email=intruso@x.com" --data-urlencode "token=$T" --data-urlencode "client_id=$CID" \
   --data-urlencode "redirect_uri=http://localhost/cb" \
   --data-urlencode "code_challenge=$CHALLENGE" --data-urlencode "code_challenge_method=S256")
 chk "email fuera de allowlist → 403" "$BAD" "403"
+BADTOK=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/callback" -X POST \
+  --data-urlencode "email=test@example.com" --data-urlencode "token=equivocado" --data-urlencode "client_id=$CID" \
+  --data-urlencode "redirect_uri=http://localhost/cb" \
+  --data-urlencode "code_challenge=$CHALLENGE" --data-urlencode "code_challenge_method=S256")
+chk "email correcto sin el token → 403" "$BADTOK" "403"
 
 echo "── 8. /token: código + PKCE → JWT ──"
 TOK=$(curl -s "$BASE/token" -X POST \
@@ -95,46 +100,34 @@ chkc "token → access_token (JWT)" "$JWT" '.'
 AUDCLAIM=$(printf '%s' "$JWT" | cut -d. -f2 | tr '_-' '/+' | { read x; printf '%s==' "$x"; } | base64 -d 2>/dev/null)
 chkc "aud del JWT = resource (RFC 8707)" "$AUDCLAIM" "$BASE/mcp"
 
-echo "── 9. initialize con el JWT → sesión ──"
-INIT=$(curl -s -D - "$BASE/mcp" -X POST -H "authorization: Bearer $JWT" -H "$CT" -H "$ACC" \
+echo "── 9. initialize con el JWT (servidor sin sesiones) ──"
+INIT=$(curl -s "$BASE/mcp" -X POST -H "authorization: Bearer $JWT" -H "$CT" -H "$ACC" \
   -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"$PV\",\"capabilities\":{},\"clientInfo\":{\"name\":\"smoke\",\"version\":\"1\"}}}")
-SID=$(printf '%s' "$INIT" | grep -i '^mcp-session-id:' | awk '{print $2}' | tr -d '\r')
-chkc "initialize (OAuth) → Mcp-Session-Id" "$SID" '.'
-curl -s "$BASE/mcp" -X POST -H "authorization: Bearer $JWT" -H "mcp-session-id: $SID" -H "$CT" -H "$ACC" \
-  -d '{"jsonrpc":"2.0","method":"notifications/initialized"}' >/dev/null
+chkc "initialize (OAuth) → serverInfo caronte" "$INIT" '"name":"caronte"'
 
-echo "── 10. tools/list con JWT + sesión ──"
-TL=$(curl -s "$BASE/mcp" -X POST -H "authorization: Bearer $JWT" -H "mcp-session-id: $SID" -H "$CT" -H "$ACC" \
+echo "── 10. tools/list con JWT ──"
+TL=$(curl -s "$BASE/mcp" -X POST -H "authorization: Bearer $JWT" -H "$CT" -H "$ACC" \
   -d '{"jsonrpc":"2.0","id":2,"method":"tools/list"}')
-chkc "tools/list (OAuth) lista run_command" "$TL" 'run_command'
+chkc "tools/list (OAuth) lista caronte_run_command" "$TL" 'caronte_run_command'
+chkc "tools/list (OAuth) lista caronte_read_image" "$TL" 'caronte_read_image'
 
 echo "── 10b. Los controles de seguridad aplican IGUAL a peticiones OAuth ──"
-RC=$(curl -s "$BASE/mcp" -X POST -H "authorization: Bearer $JWT" -H "mcp-session-id: $SID" -H "$CT" -H "$ACC" \
-  -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_text","arguments":{"host":"server","path":"/tmp/zz/.env"}}}')
-chkc "read_text .env vía OAuth → ROJO (ruta roja aplica)" "$RC" 'ROJO'
-RA=$(curl -s "$BASE/mcp" -X POST -H "authorization: Bearer $JWT" -H "mcp-session-id: $SID" -H "$CT" -H "$ACC" \
-  -d '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"run_command","arguments":{"host":"server","command":"npm install x"}}}')
-chkc "ámbar vía OAuth en READ-ONLY → rechazado (gate aplica)" "$RA" 'READ-ONLY'
+RC=$(curl -s "$BASE/mcp" -X POST -H "authorization: Bearer $JWT" -H "$CT" -H "$ACC" \
+  -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"caronte_read_text","arguments":{"host":"server","path":"/tmp/zz/.env"}}}')
+chkc "read_text .env vía OAuth → ROJO" "$RC" 'ROJO'
+RD=$(curl -s "$BASE/mcp" -X POST -H "authorization: Bearer $JWT" -H "$CT" -H "$ACC" \
+  -d '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"caronte_run_command","arguments":{"host":"server","command":"rm -rf /tmp/caronte-no-existe"}}}')
+chkc "rm -rf vía OAuth → ROJO" "$RD" 'ROJO'
 
-echo "── 11. Retrocompat: token fijo por ?key= (Claude Code / curl) ──"
-I2=$(curl -s -D - "$BASE/mcp?key=$T" -X POST -H "$CT" -H "$ACC" \
-  -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"$PV\",\"capabilities\":{},\"clientInfo\":{\"name\":\"smoke2\",\"version\":\"1\"}}}")
-SID2=$(printf '%s' "$I2" | grep -i '^mcp-session-id:' | awk '{print $2}' | tr -d '\r')
-chkc "static ?key= initialize → sesión" "$SID2" '.'
-curl -s "$BASE/mcp?key=$T" -X POST -H "mcp-session-id: $SID2" -H "$CT" -H "$ACC" \
-  -d '{"jsonrpc":"2.0","method":"notifications/initialized"}' >/dev/null
-TL2=$(curl -s "$BASE/mcp?key=$T" -X POST -H "mcp-session-id: $SID2" -H "$CT" -H "$ACC" \
+echo "── 11. Token fijo ──"
+I3=$(curl -s "$BASE/mcp" -X POST -H "authorization: Bearer $T" -H "$CT" -H "$ACC" \
   -d '{"jsonrpc":"2.0","id":2,"method":"tools/list"}')
-chkc "static token tools/list" "$TL2" 'run_command'
-# Header Bearer con el token fijo también:
-I3=$(curl -s -D - "$BASE/mcp" -X POST -H "authorization: Bearer $T" -H "$CT" -H "$ACC" \
-  -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"$PV\",\"capabilities\":{},\"clientInfo\":{\"name\":\"smoke3\",\"version\":\"1\"}}}")
-chkc "static Bearer header initialize → sesión" "$(printf '%s' "$I3" | grep -i '^mcp-session-id:')" 'mcp-session-id'
+chkc "token fijo por cabecera → tools/list" "$I3" 'caronte_run_command'
+KQ=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/mcp?key=$T" -X POST -H "$CT" -H "$ACC" \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/list"}')
+chk "token fijo en la URL (?key=) → 401" "$KQ" "401"
 
 echo "── 12. Bordes ──"
-S404=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/mcp?key=$T" -X POST -H "mcp-session-id: no-existe" -H "$CT" -H "$ACC" \
-  -d '{"jsonrpc":"2.0","id":3,"method":"tools/list"}')
-chk "sesión inexistente → 404" "$S404" "404"
 BJ=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/mcp" -X POST -H "authorization: Bearer ${JWT}TAMPER" -H "$CT" -H "$ACC" \
   -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"$PV\",\"capabilities\":{},\"clientInfo\":{\"name\":\"x\",\"version\":\"1\"}}}")
 chk "JWT manipulado (firma inválida) → 401" "$BJ" "401"
