@@ -1,0 +1,19 @@
+{
+  "name": "caronte",
+  "version": "2.1.0",
+  "description": "MCP server for file transfer and remote shell between machines",
+  "type": "module",
+  "main": "server.mjs",
+  "scripts": {
+    "start": "node server.mjs",
+    "setup": "bash setup.sh",
+    "test": "for t in test/*.test.mjs; do node \"$t\" || exit 1; done"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.16.1",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "zod": "^3.24.2"
+  },
+  "license": "MIT"
+}

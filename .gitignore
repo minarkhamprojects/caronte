@@ -1,0 +1,8 @@
+node_modules/
+.env
+.envy
+*.log
+*.bak
+.DS_Store
+CUTOVER.md
+CUTOVER-OAUTH.md

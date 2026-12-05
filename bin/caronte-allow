@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# caronte-allow — agrega una carpeta a la lista verde de escritura de Caronte.
+# Córrelo desde TU shell (no desde Caronte: el archivo es ruta roja, las tools
+# no pueden agregarse carpetas a sí mismas).
+#
+#   caronte-allow /ruta/absoluta/a/la/carpeta
+#
+set -euo pipefail
+FILE="${CARONTE_GREEN_DIRS_FILE:-$HOME/.caronte/green-write-dirs}"
+D="${1:-}"
+
+if [ -z "$D" ]; then
+  echo "uso: caronte-allow /ruta/absoluta" >&2
+  exit 1
+fi
+case "$D" in
+  /*) ;;
+  *) echo "error: debe ser ruta absoluta (empezar con /)" >&2; exit 1 ;;
+esac
+D="${D%/}"  # sin barra final
+
+mkdir -p "$(dirname "$FILE")"
+touch "$FILE"
+if grep -qxF "$D" "$FILE"; then
+  echo "ya estaba en la lista: $D"
+  exit 0
+fi
+printf '%s\n' "$D" >> "$FILE"
+echo "agregada a la lista verde: $D"
+echo "(aplica en vivo; no hace falta reiniciar Caronte)"
