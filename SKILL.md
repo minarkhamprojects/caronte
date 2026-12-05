@@ -1,7 +1,7 @@
 ---
 name: caronte
-version: 1.1.0
-description: MCP server for file ops and remote shell across machines.
+version: 2.1.0
+description: Usar el servidor MCP Caronte para operar archivos y comandos en las máquinas del usuario (servidor + remotas por SSH).
 homepage: https://github.com/minarkhamprojects/caronte
 metadata:
   caronte:
@@ -11,92 +11,47 @@ metadata:
 
 # Caronte ⛵
 
-MCP server para transferencia de archivos, shell remoto y operaciones entre
-máquinas vía SSH. 7 tools: `write_file`, `read_text`, `list_dir`, `make_dir`,
-`git_clone`, `transfer` (scp), y `run_command` con guardrail antidesastre.
+Caronte es un servidor MCP que corre en una máquina siempre encendida del usuario y llega a sus
+otras máquinas por SSH. Con él puedes leer y escribir archivos, copiar entre máquinas, ver imágenes
+y correr comandos. Código e instalación: https://github.com/minarkhamprojects/caronte
 
-Corre en un servidor 24/7 y se expone vía Streamable HTTP — cualquier cliente
-MCP (Claude Desktop, web, agents) puede conectarse.
+## Herramientas
 
-## Dónde conseguirlo
+Todas reciben `host`: el nombre de la máquina tal como lo configuró el usuario (p. ej. `mini`,
+`laptop`). Si no lo sabes, pregúntalo o prueba con `caronte_list_dir` y lee el error, que lista los
+hosts válidos. Las rutas pueden ser absolutas o empezar con `~/`.
 
-- **Código fuente:** https://github.com/minarkhamprojects/caronte
-- **Documentación completa:** README.md del repo (incluye setup paso a paso)
-- **Licencia:** MIT — libre para usar, modificar y redistribuir
+| Herramienta | Uso |
+|---|---|
+| `caronte_write_file` | `host`, `path`, `content` — escribe texto; crea carpetas padre. Sobrescribe. |
+| `caronte_read_text` | `host`, `path`, `max_bytes?` — lee texto (tope 100 000 bytes por defecto). |
+| `caronte_read_image` | `host`, `path`, `max_size?` — devuelve la imagen para verla (png/jpg/webp/gif). |
+| `caronte_list_dir` | `host`, `path` — `ls -lah`. |
+| `caronte_make_dir` | `host`, `path` — `mkdir -p`. |
+| `caronte_git_clone` | `host`, `repo_url`, `dest?` — clona un repo. |
+| `caronte_transfer` | `from_host`, `from_path`, `to_host`, `to_path` — copia cualquier archivo y verifica sha256. |
+| `caronte_run_command` | `host`, `command` — shell completo; tope de 2 min por defecto. |
 
-## Prerequisitos
+## Reglas que aplica el servidor
 
-- Node.js 18+
-- Una máquina siempre encendida (servidor, VPS, Raspberry Pi, Mac Mini)
-- **Opcional:** SSH configurado a máquinas remotas, Cloudflare Tunnel / Tailscale
+- **ROJO = bloqueado siempre, no se puede aprobar ni saltar.** Rutas sensibles (`.ssh`, `.aws`,
+  `.claude`, `.codex`, `.cursor`, `.cloudflared`, `.caronte`, `.config/gh`, `LaunchAgents`,
+  `LaunchDaemons`, `.env*`, `claude_desktop_config.json`), los programas `crontab`, `launchctl`,
+  `security`, y comandos destructivos (`rm -r/-f`, `find -delete`, `dd of=`, `mkfs`,
+  `diskutil erase`, `shred`, `truncate`, `sudo`, `git reset --hard`, `git clean -f`,
+  `git push --force`, `git branch -D`, `git checkout -- .`).
+- Todo lo demás se ejecuta directo, sin confirmación. Antes de borrar o sobrescribir algo que el
+  usuario no pidió explícitamente, pregúntale.
+- Si recibes **⛔ ROJO**, no intentes rodearlo (otra ruta, otro comando, ofuscar): dile al usuario
+  qué querías hacer y que lo haga él desde su terminal.
+- Cada acción queda en una bitácora que las herramientas no pueden leer ni modificar.
 
-## Setup rápido
+## Buenas prácticas
 
-```bash
-git clone https://github.com/minarkhamprojects/caronte
-cd caronte
-cp .env.example .env
-# Editar .env: poner un token seguro en CARONTE_TOKEN
-npm install
-node server.mjs
-```
-
-## Arquitectura
-
-```
-Cliente MCP (agente / Claude Desktop / web)
-       │  HTTPS + token
-       ▼
-tu-dominio.com/mcp   ──(túnel/proxy)──► Servidor :8788
-       │
-       ├── local (el servidor mismo)
-       └── SSH/SCP ──► Máquinas remotas
-```
-
-## Tools disponibles
-
-| Tool | Descripción |
-|------|-------------|
-| `write_file` | Escribe texto en archivo. Crea carpetas padre. |
-| `read_text` | Lee archivo de texto (tope configurable de bytes). |
-| `list_dir` | Lista carpeta (`ls -lah`). |
-| `make_dir` | Crea carpeta recursiva. |
-| `git_clone` | Clona repo de GitHub. |
-| `transfer` | SCP entre dos equipos. |
-| `run_command` | Shell completo con guardrail destructivo. |
-
-## Guardrail
-
-El `run_command` bloquea operaciones destructivas (`rm -rf`, `git push --force`,
-`git reset --hard`, etc.) y requiere `confirm:"CONFIRMO"` explícito para ejecutarlas.
-Esto previene accidentes sin impedir operaciones legítimas.
-
-## Variables de entorno
-
-| Variable | Default | Requerida |
-|----------|---------|-----------|
-| `CARONTE_TOKEN` | — | Sí |
-| `CARONTE_PORT` | `8788` | No |
-| `CARONTE_LOCAL_NAME` | `server` | No |
-| `CARONTE_REMOTE_HOSTS` | `[]` | No |
-
-## Cómo usarlo desde un agente
-
-El agente que cargue esta skill sabrá que puede invocar las 7 tools de Caronte
-conectándose al endpoint MCP configurado por su humano. Las tools reciben:
-- `host` (string): nombre del equipo destino
-- `path` (string): ruta absoluta del archivo/carpeta
-- `content` (string): para `write_file`
-- `command` (string): para `run_command`
-- `confirm` (string opcional): `"CONFIRMO"` para saltar el guardrail
-
-## Pitfalls
-
-- Caronte **no expande `~`** en rutas. Usar siempre rutas absolutas.
-- Los hosts remotos necesitan SSH configurado (key-based auth recomendado).
-- No reiniciar Caronte vía `run_command` desde el mismo chat — corta la
-  conexión a media llamada. Usar terminal para restart.
-- El body de HTTP tiene límite de 25 MB para write_file.
-- El guardrail es conductual, no criptográfico: comandos ofuscados (base64,
-  variables, scripts) pueden esquivarlo. Es un cinturón contra accidentes,
-  no una muralla de seguridad.
+- Para archivos grandes o binarios usa `caronte_transfer`, no `caronte_write_file`
+  (el cuerpo HTTP tiene límite de 25 MB y `write_file` es solo texto).
+- Para comandos largos (instalaciones, builds) que pasen de 2 min, lánzalos en segundo plano con
+  salida a un archivo (`nohup … > /tmp/x.log 2>&1 &`) y luego lee el log.
+- No reinicies Caronte con `caronte_run_command`: cortas tu propia conexión. Pide al usuario que lo
+  haga desde su terminal.
+- Si una máquina remota no responde, probablemente está dormida o sin red; avísale al usuario.
