@@ -22,7 +22,7 @@ import { randomUUID } from "node:crypto";
 import { promisify } from "node:util";
 import { execFile as _execFile, exec as _exec } from "node:child_process";
 import { mkdir, mkdtemp, open, readFile, rm, stat, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { tmpdir, homedir } from "node:os";
 import { join, dirname } from "node:path";
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -135,6 +135,16 @@ async function guarded(action, run, { redIsError = false } = {}) {
 }
 
 // ─────────────────────────── helpers ───────────────────────────
+// En el host local no hay shell que expanda "~": se expande aquí, igual que lo
+// hace security.mjs al clasificar, para que se ejecute sobre la MISMA ruta que
+// se revisó. En hosts remotos la ruta pasa por ssh y la expande el shell remoto.
+function expandHome(p) {
+  if (p === "~") return homedir();
+  if (typeof p === "string" && (p.startsWith("~/") || p.startsWith("~\\"))) return join(homedir(), p.slice(2));
+  return p;
+}
+const L = (host, p) => (HOSTS[host]?.local ? expandHome(p) : p);
+
 async function runFixed(file, args, timeout = IO_TIMEOUT) {
   const { stdout, stderr } = await execFile(file, args, { timeout, maxBuffer: MAXBUF });
   return (stdout || stderr || "").trim();
@@ -189,8 +199,9 @@ function buildServer() {
       { tool: "write_file", host, cwd: cwdOf(host), paths: [path], command: `write_file → ${host}:${path} (${Buffer.byteLength(content, "utf8")} bytes)` },
       async () => {
         if (HOSTS[host]?.local) {
-          await mkdir(dirname(path), { recursive: true });
-          await atomicWrite(path, content);
+          const lp = expandHome(path);
+          await mkdir(dirname(lp), { recursive: true });
+          await atomicWrite(lp, content);
         } else {
           const tmp = join(tmpdir(), `ft-${randomUUID()}`);
           await writeFile(tmp, content, "utf8");
@@ -209,7 +220,7 @@ function buildServer() {
       { tool: "read_text", host, cwd: cwdOf(host), paths: [path], command: `read_text → ${host}:${path}` },
       async () => {
         if (HOSTS[host]?.local) {
-          const buf = await readFile(path);
+          const buf = await readFile(expandHome(path));
           return ok(buf.subarray(0, max_bytes).toString("utf8"));
         }
         return ok(await runFixed("ssh", [ssh(host), "head", "-c", String(max_bytes), "--", path]));
@@ -222,14 +233,15 @@ function buildServer() {
       { tool: "read_image", host, cwd: cwdOf(host), paths: [path], command: `read_image → ${host}:${path} (max_size ${max_size})` },
       async () => {
         if (!HOSTS[host]) throw new Error(`host desconocido: ${host}. Válidos: ${Object.keys(HOSTS).join(", ")}`);
-        if (!path.startsWith("/")) throw new Error(`path debe ser absoluto (sin ~): ${path}`);
+        const ipath = L(host, path);
+        if (!ipath.startsWith("/")) throw new Error(`path debe ser absoluto: ${path}`);
         const ext = (path.split("/").pop().match(/\.([^.]+)$/) || [])[1]?.toLowerCase() || "";
         if (!IMG_EXTS.has(ext)) throw new Error(`formato no soportado: "${ext ? "." + ext : "(sin extensión)"}". Soportados: png, jpg, jpeg, webp, gif`);
 
         const work = await mkdtemp(join(tmpdir(), "caronte-img-"));
         try {
           // Fuente local: el original tal cual. Laptop: scp a temporal (mismo mecanismo que transfer).
-          let src = path;
+          let src = ipath;
           if (!HOSTS[host].local) {
             src = join(work, `src.${ext}`);
             await runFixed("scp", ["-p", `${ssh(host)}:${path}`, src]);
@@ -275,7 +287,7 @@ function buildServer() {
     { host: z.string(), path: z.string() },
     wrap(({ host, path }) => guarded(
       { tool: "list_dir", host, cwd: cwdOf(host), paths: [path], command: `list_dir → ${host}:${path}` },
-      async () => ok(await onHost(host, ["ls", "-lah", path])))));
+      async () => ok(await onHost(host, ["ls", "-lah", L(host, path)])))));
 
   s.tool("caronte_make_dir",
     "Crea una carpeta (recursivo, mkdir -p) en el equipo remoto.",
@@ -283,7 +295,7 @@ function buildServer() {
     wrap(({ host, path }) => guarded(
       { tool: "make_dir", host, cwd: cwdOf(host), paths: [path], command: `make_dir → ${host}:${path}` },
       async () => {
-        await onHost(host, ["mkdir", "-p", path]);
+        await onHost(host, ["mkdir", "-p", L(host, path)]);
         return ok(`OK carpeta: ${host}:${path}`);
       })));
 
@@ -293,7 +305,7 @@ function buildServer() {
     wrap(({ host, repo_url, dest }) => guarded(
       { tool: "git_clone", host, cwd: cwdOf(host), paths: dest ? [dest] : [], command: `git_clone ${repo_url} → ${host}:${dest || "(cwd)"}` },
       async () => {
-        const args = ["git", "clone", repo_url, ...(dest ? [dest] : [])];
+        const args = ["git", "clone", repo_url, ...(dest ? [L(host, dest)] : [])];
         const out = await onHost(host, args);
         return ok(`OK clonado en ${host}.\n${out}`);
       })));
@@ -304,10 +316,11 @@ function buildServer() {
     wrap(({ from_host, from_path, to_host, to_path }) => guarded(
       { tool: "transfer", host: to_host, cwd: cwdOf(to_host), paths: [to_path, from_path], command: `transfer ${from_host}:${from_path} → ${to_host}:${to_path}` },
       async () => {
-        const src = HOSTS[from_host]?.local ? from_path : `${ssh(from_host)}:${from_path}`;
-        const dst = HOSTS[to_host]?.local ? to_path : `${ssh(to_host)}:${to_path}`;
+        const fp = L(from_host, from_path), tp = L(to_host, to_path);
+        const src = HOSTS[from_host]?.local ? fp : `${ssh(from_host)}:${fp}`;
+        const dst = HOSTS[to_host]?.local ? tp : `${ssh(to_host)}:${tp}`;
         await runFixed("scp", ["-3", "-p", src, dst]);
-        const [hs, hd] = await Promise.all([sha256Host(from_host, from_path), sha256Host(to_host, to_path)]);
+        const [hs, hd] = await Promise.all([sha256Host(from_host, fp), sha256Host(to_host, tp)]);
         if (!hs || hs !== hd) {
           throw new Error(`checksum NO coincide tras copiar (origen ${hs || "?"} ≠ destino ${hd || "?"})`);
         }
