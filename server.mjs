@@ -151,7 +151,7 @@ async function runFixed(file, args, timeout = IO_TIMEOUT) {
   return (stdout || stderr || "").trim();
 }
 async function onHost(host, argv) {
-  return HOSTS[host].local ? runFixed(argv[0], argv.slice(1)) : runFixed("ssh", [ssh(host), ...argv]);
+  return HOSTS[host]?.local ? runFixed(argv[0], argv.slice(1)) : runFixed("ssh", [ssh(host), ...argv]);
 }
 async function sha256Host(host, path) {
   if (HOSTS[host]?.local) return sha256Local(path);
