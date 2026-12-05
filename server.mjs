@@ -1,11 +1,13 @@
 // server.mjs — Caronte: MCP para transferencia de archivos y operación remota.
 // Versión template lista para publicar.
 //
-// Tools: write_file, read_text, read_image, list_dir, make_dir, git_clone, transfer, run_command
+// Tools: caronte_write_file, caronte_read_text, caronte_read_image, caronte_list_dir,
+//        caronte_make_dir, caronte_git_clone, caronte_transfer, caronte_run_command
 //
-// AUTH (dos vías, coexisten):
-//   - Token fijo por header `Authorization: Bearer` o `?key=` (chats, Code, curl).
-//   - OAuth 2.1 (PKCE + DCR), opcional, para conectar sin token en la URL.
+// AUTH (tres vías, coexisten):
+//   - Token fijo por cabecera `Authorization: Bearer` (Claude Code, curl).
+//   - OAuth 2.1 (PKCE + DCR), opcional, para el conector de claude.ai.
+//   - JWT de Cloudflare Access, opcional, si el servidor está detrás de Access.
 //
 // CONTROL DE SEGURIDAD — DOS niveles (superficie de SALIDA, no confía en el modelo):
 //   VERDE → ejecuta directo. Default: todo lo que no sea rojo, fluye.
@@ -30,6 +32,19 @@ import { reglas } from "./reglas.mjs";
 import { auditId, auditAttempt, auditResult, enforceAppendOnly, AUDIT_LOG_PATH } from "./audit.mjs";
 import { atomicWrite, sha256Local } from "./fsutil.mjs";
 import { createOAuth } from "./oauth.mjs";
+import accessJwt from "./access-jwt.cjs";
+
+// ── Cloudflare Access (tercera vía de auth; opcional) ──
+// Si Caronte está detrás de una app de Cloudflare Access (p. ej. con Managed
+// OAuth para el conector de claude.ai), Cloudflare manda la cabecera
+// Cf-Access-Jwt-Assertion. Se valida firma, equipo, audiencia y correo.
+// Apagado si falta cualquiera de las tres variables.
+const ACCESS_TEAM = (process.env.CARONTE_ACCESS_TEAM_DOMAIN || "").trim();
+const ACCESS_AUD = (process.env.CARONTE_ACCESS_AUD || "").trim();
+const ACCESS_EMAIL = (process.env.CARONTE_ACCESS_EMAIL || "").trim();
+const access = (ACCESS_TEAM && ACCESS_AUD && ACCESS_EMAIL)
+  ? accessJwt.createAccessVerifier({ team: ACCESS_TEAM, aud: ACCESS_AUD, email: ACCESS_EMAIL })
+  : null;
 
 const execFile = promisify(_execFile);
 const exec = promisify(_exec);
@@ -325,14 +340,19 @@ app.get("/health", (_req, res) => res.json({ ok: true, name: "caronte" }));
 // Monta metadata + /register + /authorize + /token + /callback (públicos).
 if (oauth) oauth.mount(app);
 
-// ── AUTH del endpoint MCP: token fijo O JWT de OAuth ──
-// NOTA: acepta ?key=/?token= además del header porque la UI de connectors de
-// claude.ai no permite headers custom (issue anthropics/claude-ai-mcp#112).
-// Mitigado: ~/.cloudflared es ruta roja + rotar el token. OAuth lo cierra.
-function authRequest(req) {
+// ── AUTH del endpoint MCP: JWT de Cloudflare Access, token fijo o JWT de OAuth ──
+// El token fijo solo entra por cabecera (nunca en la URL: las URLs quedan en
+// logs e historiales). Para claude.ai, que no permite cabeceras propias en un
+// conector, se usa OAuth o Cloudflare Access.
+async function authRequest(req) {
+  const cfJwt = req.headers["cf-access-jwt-assertion"];
+  if (access && cfJwt) {
+    const p = await access.verify(cfJwt);
+    if (p) return { kind: "access", sub: p.sub, client: access.client(p) };
+  }
   const authz = req.headers.authorization || "";
   const bearer = authz.startsWith("Bearer ") ? authz.slice(7).trim() : null;
-  const staticTok = bearer || req.query.key || req.query.token || null;
+  const staticTok = bearer || null;
   if (staticTok && staticTok === TOKEN) return { kind: "static" };
   if (oauth && bearer) {
     const v = oauth.verifyAccessToken(bearer);
@@ -353,7 +373,7 @@ function unauth(res, body = true) {
 // Caronte solo expone tools (sin notificaciones servidor→cliente), así que no
 // pierde nada en modo stateless. Un Mcp-Session-Id recibido se ignora.
 app.post("/mcp", async (req, res) => {
-  if (!authRequest(req)) return unauth(res);
+  if (!(await authRequest(req))) return unauth(res);
   try {
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     res.on("close", () => { try { transport.close(); } catch { /* */ } });
@@ -366,12 +386,12 @@ app.post("/mcp", async (req, res) => {
 });
 
 // Sin sesiones no hay stream de servidor ni terminación de sesión (405 por spec).
-app.get("/mcp", (req, res) => {
-  if (!authRequest(req)) return unauth(res, false);
+app.get("/mcp", async (req, res) => {
+  if (!(await authRequest(req))) return unauth(res, false);
   res.set("Allow", "POST").status(405).end();
 });
-app.delete("/mcp", (req, res) => {
-  if (!authRequest(req)) return unauth(res, false);
+app.delete("/mcp", async (req, res) => {
+  if (!(await authRequest(req))) return unauth(res, false);
   res.set("Allow", "POST").status(405).end();
 });
 
@@ -383,5 +403,8 @@ app.listen(PORT, "127.0.0.1", () => {
   console.log("🚦 Dos niveles: ROJO bloquea (secretos, config de IA, persistencia, destructivos) — todo lo demás FLUYE sin aprobación.");
   console.log(oauth
     ? `🔑 OAuth 2.1 activo — issuer ${PUBLIC_URL}, email permitido ${OAUTH_EMAIL}`
-    : "🔑 OAuth desactivado (faltan CARONTE_PUBLIC_URL / CARONTE_OAUTH_ALLOWED_EMAIL) — solo token fijo.");
+    : "🔑 OAuth desactivado (faltan CARONTE_PUBLIC_URL / CARONTE_OAUTH_ALLOWED_EMAIL).");
+  console.log(access
+    ? `🛡️  Cloudflare Access activo (${ACCESS_TEAM}).`
+    : "🛡️  Cloudflare Access desactivado (faltan CARONTE_ACCESS_TEAM_DOMAIN / _AUD / _EMAIL).");
 });
