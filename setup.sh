@@ -1,94 +1,78 @@
 #!/usr/bin/env bash
-set -e
+# setup.sh — instalación interactiva de Caronte en la máquina servidor.
+# Crea .env (si no existe), instala dependencias y prueba SSH a la laptop.
+# No arranca nada: al final imprime los comandos para hacerlo.
+set -euo pipefail
+cd "$(dirname "$0")"
 
 echo "========================================"
-echo "   Caronte -- Setup interactivo"
+echo "   Caronte — instalación"
 echo "========================================"
-echo ""
 
-
-# 1. Verificar dependencias
-echo ""
-echo "Verificando dependencias..."
-if ! command -v node &>/dev/null; then
-  echo "Node.js no encontrado. Instalalo: https://nodejs.org"
+# 1. Dependencias
+if ! command -v node >/dev/null 2>&1; then
+  echo "Falta Node.js (22 o más nuevo). En macOS: brew install node"
   exit 1
 fi
-echo "  Node.js $(node -v)"
-
-if ! command -v npm &>/dev/null; then
-  echo "npm no encontrado."
+NODE_MAJOR=$(node -p 'process.versions.node.split(".")[0]')
+if [ "$NODE_MAJOR" -lt 22 ]; then
+  echo "Node.js $(node -v) es muy viejo; se necesita 22 o más nuevo."
   exit 1
 fi
-echo "  npm $(npm -v)"
+echo "Node.js $(node -v) ✔"
 
-# 2. npm install
-echo ""
 echo "Instalando dependencias..."
-npm install
+npm ci --no-audit --no-fund
 
-# 3. Generar .env
-echo ""
+# 2. .env
 if [ -f .env ]; then
-  echo "Ya existe .env -- se conserva."
+  echo ".env ya existe — no lo toco."
 else
-  echo "Generando .env..."
-  TOKEN=$(node -e "console.log(require('crypto').randomUUID().replace(/-/g,''))")
-  cat > .env << ENVEOF
-# Caronte - Configuracion
+  printf "Nombre de ESTA máquina para Caronte [mini]: "
+  read -r LOCAL_NAME
+  LOCAL_NAME=${LOCAL_NAME:-mini}
+
+  REMOTE_JSON="[]"
+  printf "¿Agregar una laptop por SSH (Tailscale)? (s/N): "
+  read -r ADD
+  if [[ "$ADD" =~ ^[sSyY] ]]; then
+    printf "  Nombre de la laptop [laptop]: "
+    read -r R_NAME
+    R_NAME=${R_NAME:-laptop}
+    printf "  Destino SSH (usuario@nombre-tailscale, p. ej. ana@mi-laptop): "
+    read -r R_SSH
+    echo "  Probando: ssh $R_SSH ..."
+    if ssh -o BatchMode=yes -o ConnectTimeout=5 "$R_SSH" true 2>/dev/null; then
+      echo "  SSH OK ✔"
+    else
+      echo "  ⚠️  No conectó sin contraseña. Revisa docs/INSTALACION.md (paso 3)."
+      echo "     Se guarda igual; puedes corregirlo en .env."
+    fi
+    REMOTE_JSON=$(R_NAME="$R_NAME" R_SSH="$R_SSH" node -e 'console.log(JSON.stringify([{name:process.env.R_NAME, ssh:process.env.R_SSH}]))')
+  fi
+
+  TOKEN=$(node -e 'console.log(require("node:crypto").randomBytes(32).toString("hex"))')
+  umask 077
+  cat > .env <<EOF
+# Caronte — configuración local. NO subir a git. Ver .env.example.
 CARONTE_TOKEN=${TOKEN}
 CARONTE_PORT=8788
-CARONTE_LOCAL_NAME=server
-CARONTE_REMOTE_HOSTS=[]
-ENVEOF
-  echo "  Token generado: ${TOKEN:0:16}... (guardado en .env)"
+CARONTE_LOCAL_NAME=${LOCAL_NAME}
+CARONTE_REMOTE_HOSTS=${REMOTE_JSON}
+EOF
+  echo ".env creado (permisos 600). Token: ${TOKEN:0:8}… (completo en .env)"
 fi
 
-# 4. Configurar hosts remotos
-echo ""
-echo "Configuracion de hosts remotos"
-echo "  El servidor local ya esta configurado como 'server'."
-echo "  Quieres anadir un host remoto via SSH? (s/N): "
-read -r ADD_REMOTE
-if [[ "$ADD_REMOTE" =~ ^[sSyY] ]]; then
-  echo "  Nombre del host (ej: laptop): "
-  read -r REMOTE_NAME
-  echo "  SSH target (ej: usuario@ip): "
-  read -r REMOTE_SSH
-  echo "  Probando conexion SSH..."
-  if ssh -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5 "$REMOTE_SSH" "echo OK" 2>/dev/null; then
-    echo "  Conexion SSH exitosa"
-    EXISTING=$(grep CARONTE_REMOTE_HOSTS .env | cut -d= -f2-)
-    if [ "$EXISTING" = "[]" ] || [ -z "$EXISTING" ]; then
-      NEW_JSON="[{\"name\":\"${REMOTE_NAME}\",\"ssh\":\"${REMOTE_SSH}\"}]"
-    else
-      NEW_JSON=$(echo "$EXISTING" | node -e "
-        let hosts = [];
-        try { hosts = JSON.parse(require('fs').readFileSync('/dev/stdin','utf8')); } catch {}
-        hosts.push({name: '${REMOTE_NAME}', ssh: '${REMOTE_SSH}'});
-        console.log(JSON.stringify(hosts));
-      ")
-    fi
-    if [[ "$OSTYPE" == "darwin"* ]]; then
-      sed -i '' "s|CARONTE_REMOTE_HOSTS=.*|CARONTE_REMOTE_HOSTS=${NEW_JSON}|" .env
-    else
-      sed -i "s|CARONTE_REMOTE_HOSTS=.*|CARONTE_REMOTE_HOSTS=${NEW_JSON}|" .env
-    fi
-    echo "  Host '${REMOTE_NAME}' agregado a .env"
-  else
-    echo "  No se pudo conectar. Revisa el target SSH. Edita .env manualmente."
-  fi
-fi
+# 3. Siguientes pasos
+cat <<'EOF'
 
-# 5. Resumen
-echo ""
-echo "========================================"
-echo "   Caronte listo"
-echo "========================================"
-echo ""
-echo "  Iniciar:         node server.mjs"
-echo "  Con pm2:         pm2 start ecosystem.config.cjs"
-echo "  Health check:    curl http://127.0.0.1:8788/health"
-echo "  Logs (pm2):      pm2 logs caronte"
-echo "  Editar .env:     $PWD/.env"
-echo ""
+========================================
+   Listo. Siguientes pasos
+========================================
+  Probar a mano:      npm start
+  Dejarlo corriendo:  npm i -g pm2
+                      pm2 start ecosystem.config.cjs && pm2 save
+                      pm2 startup   (y corre el comando que imprime)
+  Comprobar:          curl http://127.0.0.1:8788/health
+  Conectar Claude:    ver docs/INSTALACION.md
+EOF
